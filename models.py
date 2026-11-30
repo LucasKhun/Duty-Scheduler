@@ -107,8 +107,11 @@ class Models:
     # Draft configuration and state
     # ------------------------------------------------------------------
     # One row per phase of the draft, in order.
-    #   max_picks: most shifts a person may take in this phase (NULL = no limit)
-    #   exclusive: 1 = only shifts nobody is assigned to yet may be chosen
+    #   max_picks:   most shifts a person may take in this phase (NULL = no limit)
+    #   exclusive:   1 = only shifts nobody is assigned to yet may be chosen
+    #   reset_order: 1 = this phase starts again from the first person in the pick
+    #                order; 0 = it continues with whoever is next after the last
+    #                pick of the previous phase (keeps shift counts within 1)
     phase = """
     CREATE TABLE IF NOT EXISTS Phase (
         session_id INTEGER NOT NULL,
@@ -116,6 +119,7 @@ class Models:
         name TEXT NOT NULL,
         max_picks INTEGER CHECK (max_picks IS NULL OR max_picks >= 1),
         exclusive INTEGER NOT NULL DEFAULT 0 CHECK (exclusive IN (0, 1)),
+        reset_order INTEGER NOT NULL DEFAULT 0 CHECK (reset_order IN (0, 1)),
         PRIMARY KEY (session_id, position),
         FOREIGN KEY (session_id) REFERENCES Session(id) ON DELETE CASCADE
     );
@@ -163,6 +167,10 @@ class Models:
     """
 
     # Where the draft is. A row exists only once the draft has started.
+    #   next_position : whose turn it is (a PickOrder position); wraps around
+    #   idle_turns    : consecutive turns that produced no pick. A phase ends when
+    #                   this reaches the number of people, i.e. a full circle in
+    #                   which nobody could pick.
     #   status 'waiting'    : someone must choose (their turn is next_position)
     #   status 'phase_done' : phase finished; run advance to open the next one
     #   status 'done'       : last phase finished
@@ -172,7 +180,7 @@ class Models:
         status TEXT NOT NULL CHECK (status IN ('waiting', 'phase_done', 'done')),
         phase_position INTEGER NOT NULL DEFAULT 1,
         next_position INTEGER NOT NULL DEFAULT 1,
-        picks_this_lap INTEGER NOT NULL DEFAULT 0,
+        idle_turns INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (session_id) REFERENCES Session(id) ON DELETE CASCADE
     );
     """

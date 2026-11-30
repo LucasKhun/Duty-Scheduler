@@ -9,7 +9,9 @@ Run it and answer the prompts:
 
 It walks through: session dates and holidays -> staff file -> preferences
 file -> phases file -> the round-robin draft, pausing for you to type a date
-whenever someone has nothing left on their ranked list. Everything is saved
+whenever someone has nothing left on their ranked list. Type 'export' at a pick
+prompt or a phase break (or say yes when the draft finishes) to save the
+schedule so far as a CSV in the same layout as the original sheet. Everything is saved
 in the database as it happens, so you can type 'quit' at any prompt (or press
 Ctrl-C) and run it again later to pick up where you left off.
 
@@ -26,6 +28,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 import shlex
 import sqlite3
 from datetime import date, datetime
@@ -275,15 +278,45 @@ def setup_session(conn, db, sid, memo):
     say("\nReady to start:")
     say(f"  {shifts} shifts, {total} role slots")
     say(f"  {people} staff in pick order, {with_prefs} with preferences")
-    for position, name, max_picks, exclusive in conn.execute(
-            "SELECT position, name, max_picks, exclusive FROM Phase WHERE session_id = ? "
-            "ORDER BY position", (sid,)):
+    for position, name, max_picks, exclusive, reset_order in conn.execute(
+            "SELECT position, name, max_picks, exclusive, reset_order FROM Phase "
+            "WHERE session_id = ? ORDER BY position", (sid,)):
         types = "/".join(r[0] for r in conn.execute(
             "SELECT shift_type FROM PhaseShiftType WHERE session_id = ? AND phase_position = ? "
             "ORDER BY shift_type", (sid, position)))
         say(f"  Phase {position}: {name} ({types}; "
             f"{'no limit' if max_picks is None else f'max {max_picks} each'}"
-            f"{'; unclaimed dates only' if exclusive else ''})")
+            f"{'; unclaimed dates only' if exclusive else ''}"
+            f"{'; restarts the pick order' if reset_order and position > 1 else ''})")
+
+
+# ----------------------------------------------------------------------
+# Export
+# ----------------------------------------------------------------------
+def default_export_name(conn, sid):
+    name = conn.execute("SELECT name FROM Session WHERE id = ?", (sid,)).fetchone()[0]
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").lower() or f"session_{sid}"
+    return f"schedule_{slug}.csv"
+
+
+def do_export(conn, db, sid):
+    """Ask where to save, then write the schedule CSV. Safe at any point in the draft:
+    open slots are simply left blank."""
+    def step():
+        path = os.path.expanduser(ask("Save the schedule as", default_export_name(conn, sid))
+                                  .strip().strip("\"'"))
+        argv = ["export", "-s", sid, path]
+        if os.path.exists(path):
+            if not ask_yes_no(f"{path} already exists. Overwrite it?", False):
+                say("Export cancelled.")
+                return
+            argv.append("--overwrite")
+        run_command(conn, db, argv)
+        with open(path, "rb") as f:
+            data = f.read()
+        log.info("FILE  | exported schedule: %s (%d bytes, sha256 %s)", os.path.abspath(path),
+                 len(data), hashlib.sha256(data).hexdigest()[:16])
+    attempt("Export", step, required=False)
 
 
 # ----------------------------------------------------------------------
@@ -313,10 +346,13 @@ def handle_waiting(conn, db, sid, status):
     log.info("TURN  | phase=%s staff=%s <%s> open_dates=%d", status["phase"]["position"],
              name, email, len(options))
     while True:
-        choice = ask(f"{name}: enter a date (number or M/D), 'pass', or 'list'")
+        choice = ask(f"{name}: enter a date (number or M/D), 'pass', 'list', or 'export'")
         lowered = choice.lower()
         if lowered in ("list", "l", "?"):
             print_options(options)
+            continue
+        if lowered == "export":
+            do_export(conn, db, sid)
             continue
         if lowered in ("pass", "p"):
             say(f"  {name} passes (they will be asked again next lap).")
@@ -343,11 +379,15 @@ def handle_phase_done(conn, db, sid, status, memo):
         banner(conn, sid, status)
         say(f"Phase {ph['position']} ({ph['name']}) is complete.")
         if ph["next_name"]:
-            say(f"Next up: Phase {ph['position'] + 1} ({ph['next_name']}).")
+            starter = conn.execute("SELECT name FROM Staff WHERE id = ?",
+                                   (status["next_staff_id"],)).fetchone()[0]
+            say(f"Next up: Phase {ph['position'] + 1} ({ph['next_name']}), "
+                + (f"restarting the pick order with {starter}." if ph["next_reset_order"]
+                   else f"continuing the pick order with {starter}."))
         else:
             say("There are no further phases; continuing will finish the draft.")
-        choice = ask("Press Enter to continue, 'r' to reload the phases file first, or 'quit' "
-                     "to stop for now").lower()
+        choice = ask("Press Enter to continue, 'r' to reload the phases file first, 'export' to "
+                     "save the schedule so far, or 'quit' to stop for now").lower()
         if choice in ("", "y", "yes"):
             say(f"\nOpening Phase {ph['position'] + 1}: {ph['next_name']}" if ph["next_name"]
                 else "\nFinishing the draft.")
@@ -356,10 +396,13 @@ def handle_phase_done(conn, db, sid, status, memo):
             attempt("Phases file", lambda: step_load_phases(conn, db, sid, memo), required=False)
             status = shiftPicker.draft_status(conn, sid)
             continue
-        say("  Press Enter, type 'r', or type 'quit'.")
+        if choice == "export":
+            do_export(conn, db, sid)
+            continue
+        say("  Press Enter, type 'r', 'export', or 'quit'.")
 
 
-def finish(conn, sid):
+def finish(conn, db, sid):
     filled, total = slots(conn, sid)
     say("")
     say("=" * 64)
@@ -372,6 +415,8 @@ def finish(conn, sid):
             "WHERE p.session_id = ? ORDER BY p.position", (sid,)):
         say(f"  {name:<20} {count}")
     log.info("DONE  | draft complete for session %s (%d of %d slots filled)", sid, filled, total)
+    if ask_yes_no("\nExport the schedule to a CSV file now?", True):
+        do_export(conn, db, sid)
 
 
 def run_draft(conn, db, sid, memo):
@@ -393,7 +438,7 @@ def run_draft(conn, db, sid, memo):
         elif status["status"] == "phase_done":
             status = handle_phase_done(conn, db, sid, status, memo)
         else:
-            finish(conn, sid)
+            finish(conn, db, sid)
             return
 
 

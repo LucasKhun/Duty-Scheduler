@@ -12,6 +12,7 @@ Typical flow:
     python scheduler.py pass          -s 1 --staff someone@uci.edu
     python scheduler.py advance       -s 1                                         # open the next phase
     python scheduler.py status        -s 1
+    python scheduler.py export        -s 1 schedule.csv                            # any time, even mid-draft
 
 All commands accept --db (default scheduler.db). Dates may be M/D, M/D/YYYY or YYYY-MM-DD.
 """
@@ -23,6 +24,7 @@ from datetime import date
 
 import shiftPicker
 from createSession import create_session, read_holidays
+from exportSchedule import export_schedule
 from importPreferences import import_preferences, parse_date
 from importStaff import import_staff
 from loadPhases import load_phases
@@ -96,6 +98,10 @@ def render(conn, session_id, result, db):
         print(f"  Skip: {cmd} pass -s {session_id} --staff {email}")
     elif status == "phase_done":
         print(f"{label} is complete.")
+        starter = conn.execute("SELECT name FROM Staff WHERE id = ?",
+                               (result["next_staff_id"],)).fetchone()[0]
+        verb = "restarts the pick order with" if ph["next_reset_order"] else "continues the pick order with"
+        print(f"  Phase {ph['position'] + 1} {verb} {starter}.")
         print(f"  Next: {cmd} advance -s {session_id}   "
               f"(Phase {ph['position'] + 1}: {ph['next_name']})")
     else:
@@ -144,7 +150,8 @@ def cmd_load_phases(conn, args):
     for p in load_phases(conn, args.session, args.file):
         limit = "no limit" if p["max_picks"] is None else f"max {p['max_picks']}"
         extra = ", exclusive dates" if p["exclusive"] else ""
-        print(f"Phase {p['position']}: {p['name']} - {'/'.join(p['shift_types'])}, {limit}{extra}")
+        order = ", restarts the pick order" if p["reset_order"] and p["position"] > 1 else ""
+        print(f"Phase {p['position']}: {p['name']} - {'/'.join(p['shift_types'])}, {limit}{extra}{order}")
 
 
 def cmd_start(conn, args):
@@ -164,6 +171,11 @@ def cmd_pick(conn, args):
 def cmd_pass(conn, args):
     staff_id = _staff_id(conn, args.session, args.staff)
     render(conn, args.session, shiftPicker.pass_turn(conn, args.session, staff_id), args.db)
+
+
+def cmd_export(conn, args):
+    r = export_schedule(conn, args.session, args.file, overwrite=args.overwrite)
+    print(f"Wrote {r['rows']} dates to {r['path']} ({r['filled']} of {r['total']} slots filled).")
 
 
 def cmd_advance(conn, args):
@@ -214,6 +226,9 @@ def build_parser():
     p.add_argument("--date", required=True)
     p = add("pass", cmd_pass, "skip the waiting person's turn")
     p.add_argument("--staff", required=True, help="their email")
+    p = add("export", cmd_export, "write the schedule as a CSV (Date + one column per role)")
+    p.add_argument("file", help="output CSV path")
+    p.add_argument("--overwrite", action="store_true", help="replace the file if it already exists")
     p = add("advance", cmd_advance, "open the next phase")
     p.add_argument("--force", action="store_true", help="end the current phase early")
     return parser

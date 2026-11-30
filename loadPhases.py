@@ -5,7 +5,8 @@ phases.json:
     [
       {"name": "Unique weekday dates",     "shift_types": ["weekday"], "max_picks": 1,    "exclusive": true},
       {"name": "Remaining weekday shifts", "shift_types": ["weekday"], "max_picks": null, "exclusive": false},
-      {"name": "24-hour shifts",           "shift_types": ["24h"],     "max_picks": null, "exclusive": false}
+      {"name": "24-hour shifts",           "shift_types": ["24h"],     "max_picks": null, "exclusive": false,
+       "reset_order": false}
     ]
 
 Fields
@@ -14,6 +15,11 @@ Fields
     max_picks    most shifts one person may take in this phase; null = no limit
     exclusive    true = only shifts nobody is assigned to yet may be chosen
                  (optional, default false)
+    reset_order  false (default) = this phase continues the rotation with the
+                 person after the last one to pick, which keeps shift counts
+                 within 1 of each other across phases.
+                 true = this phase starts again from the first person in the
+                 pick order. (Ignored for phase 1, which always starts there.)
 
 Reloading
     Before the draft starts, the whole list can be replaced. Once it has
@@ -30,11 +36,10 @@ Usage as a module:
 import json
 import sqlite3
 import sys
-from contextlib import closing
 
 
 def _parse(path, known_types):
-    """Validate the JSON file; return [(name, max_picks, exclusive, (types...)), ...]."""
+    """Validate the JSON file; return [(name, max_picks, exclusive, reset_order, (types...)), ...]."""
     with open(path, encoding="utf-8-sig") as f:
         try:
             data = json.load(f)
@@ -53,6 +58,7 @@ def _parse(path, known_types):
         types = item.get("shift_types")
         max_picks = item.get("max_picks")
         exclusive = item.get("exclusive", False)
+        reset_order = item.get("reset_order", False)
 
         if not isinstance(name, str) or not name.strip():
             errors.append(f"{where}: 'name' is required")
@@ -71,9 +77,13 @@ def _parse(path, known_types):
             errors.append(f"{where}: 'max_picks' must be null or a whole number >= 1")
         if not isinstance(exclusive, bool):
             errors.append(f"{where}: 'exclusive' must be true or false")
+        if not isinstance(reset_order, bool):
+            errors.append(f"{where}: 'reset_order' must be true or false")
 
         if isinstance(name, str):
-            phases.append((name.strip(), max_picks, bool(exclusive) if isinstance(exclusive, bool) else False,
+            phases.append((name.strip(), max_picks,
+                           exclusive if isinstance(exclusive, bool) else False,
+                           reset_order if isinstance(reset_order, bool) else False,
                            tuple(sorted(set(types)))))
     if errors:
         raise ValueError("\n".join(errors))
@@ -82,13 +92,13 @@ def _parse(path, known_types):
 
 def _existing(conn, session_id):
     rows = []
-    for position, name, max_picks, exclusive in conn.execute(
-            "SELECT position, name, max_picks, exclusive FROM Phase "
+    for position, name, max_picks, exclusive, reset_order in conn.execute(
+            "SELECT position, name, max_picks, exclusive, reset_order FROM Phase "
             "WHERE session_id = ? ORDER BY position", (session_id,)):
         types = tuple(r[0] for r in conn.execute(
             "SELECT shift_type FROM PhaseShiftType WHERE session_id = ? AND phase_position = ? "
             "ORDER BY shift_type", (session_id, position)))
-        rows.append((name, max_picks, bool(exclusive), types))
+        rows.append((name, max_picks, bool(exclusive), bool(reset_order), types))
     return rows
 
 
@@ -97,7 +107,7 @@ def load_phases(conn, session_id, path):
     Replace the session's phases (or, once the draft has started, only the
     phases that haven't begun). Runs in one transaction.
 
-    Returns [{"position", "name", "shift_types", "max_picks", "exclusive"}, ...].
+    Returns [{"position", "name", "shift_types", "max_picks", "exclusive", "reset_order"}, ...].
     """
     with conn:
         if conn.execute("SELECT 1 FROM Session WHERE id = ?", (session_id,)).fetchone() is None:
@@ -122,26 +132,26 @@ def load_phases(conn, session_id, path):
 
         conn.execute("DELETE FROM Phase WHERE session_id = ? AND position > ?",
                      (session_id, locked))        # cascades to PhaseShiftType
-        for position, (name, max_picks, exclusive, types) in enumerate(new, start=1):
+        for position, (name, max_picks, exclusive, reset_order, types) in enumerate(new, start=1):
             if position <= locked:
                 continue
-            conn.execute("INSERT INTO Phase (session_id, position, name, max_picks, exclusive) "
-                         "VALUES (?, ?, ?, ?, ?)", (session_id, position, name, max_picks, int(exclusive)))
+            conn.execute("INSERT INTO Phase (session_id, position, name, max_picks, exclusive, reset_order) "
+                         "VALUES (?, ?, ?, ?, ?, ?)",
+                         (session_id, position, name, max_picks, int(exclusive), int(reset_order)))
             conn.executemany("INSERT INTO PhaseShiftType (session_id, phase_position, shift_type) "
                              "VALUES (?, ?, ?)", [(session_id, position, t) for t in types])
 
-    return [{"position": i, "name": n, "shift_types": list(t), "max_picks": m, "exclusive": e}
-            for i, (n, m, e, t) in enumerate(new, start=1)]
+    return [{"position": i, "name": n, "shift_types": list(t), "max_picks": m, "exclusive": e,
+             "reset_order": r} for i, (n, m, e, r, t) in enumerate(new, start=1)]
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 4:
         sys.exit("Usage: python loadPhases.py <database> <session_id> <phases.json>")
-    with closing(sqlite3.connect(sys.argv[1])) as connection:
-        connection.execute("PRAGMA foreign_keys = ON")
-        try:
-            for phase in load_phases(connection, int(sys.argv[2]), sys.argv[3]):
-                print(phase)
-        except ValueError as e:
-            sys.exit(f"Failed:\n{e}")
-
+    connection = sqlite3.connect(sys.argv[1])
+    connection.execute("PRAGMA foreign_keys = ON")
+    try:
+        for phase in load_phases(connection, int(sys.argv[2]), sys.argv[3]):
+            print(phase)
+    except ValueError as e:
+        sys.exit(f"Failed:\n{e}")

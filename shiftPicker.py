@@ -12,14 +12,21 @@ A phase (see Phase / PhaseShiftType) controls what is eligible:
     exclusive    only shifts nobody is assigned to yet
     max_picks    most shifts one person may take in the phase
 
-A phase ends after a full lap in which nobody picks. The draft then stops
-with status 'phase_done' until advance_phase() opens the next phase; after
-the last phase the status is 'done'.
+Turn order across phases
+    The rotation is a single circle. A phase ends once everyone has had a turn
+    since the last pick and nobody could pick, which leaves the pointer on the
+    person right after the last person to pick. The next phase continues from
+    there, so people who didn't get a turn's worth of picks earlier go first
+    and shift counts stay as even as possible. A phase with reset_order set
+    starts again from the first person in the pick order instead.
+
+When a phase ends the draft stops with status 'phase_done' until
+advance_phase() opens the next one; after the last phase it is 'done'.
 
 Every function returns a dict:
     {"status": "waiting",    "phase": {...}, "staff_id": 3,
      "open_shifts": [{"shift_id": 12, "date": "2027-01-06"}, ...]}
-    {"status": "phase_done", "phase": {...}}
+    {"status": "phase_done", "phase": {...}, "next_staff_id": 4}
     {"status": "done",       "phase": {...}}
     {"status": "not_started"}                 (draft_status only)
 
@@ -52,18 +59,20 @@ def tx(conn):
 # ----------------------------------------------------------------------
 def _load_phase(conn, session_id, position):
     row = conn.execute(
-        "SELECT name, max_picks, exclusive FROM Phase WHERE session_id = ? AND position = ?",
-        (session_id, position)).fetchone()
+        "SELECT name, max_picks, exclusive, reset_order FROM Phase "
+        "WHERE session_id = ? AND position = ?", (session_id, position)).fetchone()
     if row is None:
         raise ValueError(f"Phase {position} is not defined for this session")
     types = [r[0] for r in conn.execute(
         "SELECT shift_type FROM PhaseShiftType WHERE session_id = ? AND phase_position = ? "
         "ORDER BY shift_type", (session_id, position))]
     total = conn.execute("SELECT COUNT(*) FROM Phase WHERE session_id = ?", (session_id,)).fetchone()[0]
-    nxt = conn.execute("SELECT name FROM Phase WHERE session_id = ? AND position = ?",
+    nxt = conn.execute("SELECT name, reset_order FROM Phase WHERE session_id = ? AND position = ?",
                        (session_id, position + 1)).fetchone()
     return {"position": position, "name": row[0], "max_picks": row[1], "exclusive": bool(row[2]),
-            "shift_types": types, "total": total, "next_name": nxt[0] if nxt else None}
+            "reset_order": bool(row[3]), "shift_types": types, "total": total,
+            "next_name": nxt[0] if nxt else None,
+            "next_reset_order": bool(nxt[1]) if nxt else False}
 
 
 def _eligible(phase):
@@ -121,38 +130,52 @@ def _picks_used(conn, session_id, staff_id, phase):
 # ----------------------------------------------------------------------
 def _state(conn, session_id):
     return conn.execute(
-        "SELECT status, phase_position, next_position, picks_this_lap "
+        "SELECT status, phase_position, next_position, idle_turns "
         "FROM DraftState WHERE session_id = ?", (session_id,)).fetchone()
 
 
-def _bump(conn, session_id, picked):
-    conn.execute("UPDATE DraftState SET next_position = next_position + 1, "
-                 "picks_this_lap = picks_this_lap + ? WHERE session_id = ?",
-                 (1 if picked else 0, session_id))
+def _order_size(conn, session_id):
+    return conn.execute("SELECT COUNT(*) FROM PickOrder WHERE session_id = ?",
+                        (session_id,)).fetchone()[0]
+
+
+def _turn_done(conn, session_id, picked):
+    """End the current person's turn: move the pointer on (wrapping around) and
+    track the run of consecutive turns that produced no pick."""
+    conn.execute(
+        "UPDATE DraftState SET next_position = (next_position % ?) + 1, "
+        "idle_turns = CASE WHEN ? THEN 0 ELSE idle_turns + 1 END WHERE session_id = ?",
+        (_order_size(conn, session_id), 1 if picked else 0, session_id))
 
 
 def _record_pick(conn, session_id, staff_id, shift_id, phase):
     conn.execute("INSERT INTO StaffShiftAuto (shift_id, staff_id, phase_position) VALUES (?, ?, ?)",
                  (shift_id, staff_id, phase["position"]))
-    _bump(conn, session_id, picked=True)
+    _turn_done(conn, session_id, picked=True)
+
+
+def _phase_end_result(conn, session_id, status, phase):
+    result = {"status": status, "phase": phase}
+    if status == "phase_done":                    # who will open the next phase
+        pos = 1 if phase["next_reset_order"] else _state(conn, session_id)[2]
+        result["next_staff_id"] = conn.execute(
+            "SELECT staff_id FROM PickOrder WHERE session_id = ? AND position = ?",
+            (session_id, pos)).fetchone()[0]
+    return result
 
 
 def _advance(conn, session_id):
     """Auto-pick from ranked lists until someone must choose or the phase ends."""
     phase = _load_phase(conn, session_id, _state(conn, session_id)[1])
-    n = conn.execute("SELECT COUNT(*) FROM PickOrder WHERE session_id = ?", (session_id,)).fetchone()[0]
+    n = _order_size(conn, session_id)
 
     while True:
-        _, _, pos, picks = _state(conn, session_id)
-        if pos > n:                                           # end of a lap
-            if picks == 0:                                    # nobody picked: phase over
-                status = "done" if phase["position"] >= phase["total"] else "phase_done"
-                conn.execute("UPDATE DraftState SET status = ? WHERE session_id = ?",
-                             (status, session_id))
-                return {"status": status, "phase": phase}
-            conn.execute("UPDATE DraftState SET next_position = 1, picks_this_lap = 0 "
-                         "WHERE session_id = ?", (session_id,))
-            continue
+        _, _, pos, idle = _state(conn, session_id)
+        if idle >= n:                                         # a full circle with no pick
+            status = "done" if phase["position"] >= phase["total"] else "phase_done"
+            conn.execute("UPDATE DraftState SET status = ? WHERE session_id = ?",
+                         (status, session_id))
+            return _phase_end_result(conn, session_id, status, phase)
 
         staff_id = conn.execute(
             "SELECT staff_id FROM PickOrder WHERE session_id = ? AND position = ?",
@@ -160,7 +183,7 @@ def _advance(conn, session_id):
 
         if (phase["max_picks"] is not None
                 and _picks_used(conn, session_id, staff_id, phase) >= phase["max_picks"]):
-            _bump(conn, session_id, picked=False)             # already has their share
+            _turn_done(conn, session_id, picked=False)        # already has their share
             continue
 
         ranked = _next_ranked(conn, session_id, staff_id, phase)
@@ -170,7 +193,7 @@ def _advance(conn, session_id):
 
         open_shifts = _open_shifts(conn, session_id, staff_id, phase)
         if not open_shifts:                                   # nothing they could take
-            _bump(conn, session_id, picked=False)
+            _turn_done(conn, session_id, picked=False)
             continue
 
         conn.execute("UPDATE DraftState SET status = 'waiting' WHERE session_id = ?", (session_id,))
@@ -205,7 +228,7 @@ def start_draft(conn, session_id, restart=False):
             raise ValueError(f"Session {session_id} does not exist")
         if conn.execute("SELECT COUNT(*) FROM Phase WHERE session_id = ?", (session_id,)).fetchone()[0] == 0:
             raise ValueError("No phases are defined for this session (load them first)")
-        if conn.execute("SELECT COUNT(*) FROM PickOrder WHERE session_id = ?", (session_id,)).fetchone()[0] == 0:
+        if _order_size(conn, session_id) == 0:
             raise ValueError("No staff are in this session's pick order (import staff first)")
         if _state(conn, session_id) and not restart:
             raise ValueError("The draft has already started. To wipe all assignments and begin "
@@ -213,7 +236,7 @@ def start_draft(conn, session_id, restart=False):
         conn.execute("DELETE FROM StaffShift WHERE shift_id IN "
                      "(SELECT id FROM Shift WHERE session_id = ?)", (session_id,))
         conn.execute("INSERT OR REPLACE INTO DraftState "
-                     "(session_id, status, phase_position, next_position, picks_this_lap) "
+                     "(session_id, status, phase_position, next_position, idle_turns) "
                      "VALUES (?, 'waiting', 1, 1, 0)", (session_id,))
         return _advance(conn, session_id)
 
@@ -227,7 +250,7 @@ def draft_status(conn, session_id):
         status, phase_position, pos, _ = state
         phase = _load_phase(conn, session_id, phase_position)
         if status != "waiting":
-            return {"status": status, "phase": phase}
+            return _phase_end_result(conn, session_id, status, phase)
         staff_id = conn.execute("SELECT staff_id FROM PickOrder WHERE session_id = ? AND position = ?",
                                 (session_id, pos)).fetchone()[0]
         rows = _open_shifts(conn, session_id, staff_id, phase)
@@ -247,16 +270,17 @@ def submit_pick(conn, session_id, staff_id, shift_id):
 
 
 def pass_turn(conn, session_id, staff_id):
-    """Skip the waiting person's turn (they are asked again next lap)."""
+    """Skip the waiting person's turn (they are asked again next time round)."""
     with tx(conn):
         _check_turn(conn, session_id, staff_id)
-        _bump(conn, session_id, picked=False)
+        _turn_done(conn, session_id, picked=False)
         return _advance(conn, session_id)
 
 
 def advance_phase(conn, session_id, force=False):
     """Open the next phase. Normally allowed only once the current phase is
-    complete; force=True ends the current phase early, skipping any waiting pick."""
+    complete; force=True ends the current phase early, skipping any waiting pick.
+    The rotation continues where it stopped unless the next phase has reset_order."""
     with tx(conn):
         state = _state(conn, session_id)
         if state is None:
@@ -271,7 +295,11 @@ def advance_phase(conn, session_id, force=False):
         if position >= phase["total"]:
             conn.execute("UPDATE DraftState SET status = 'done' WHERE session_id = ?", (session_id,))
             return {"status": "done", "phase": phase}
-        conn.execute("UPDATE DraftState SET phase_position = ?, next_position = 1, "
-                     "picks_this_lap = 0, status = 'waiting' WHERE session_id = ?",
-                     (position + 1, session_id))
+        if phase["next_reset_order"]:
+            conn.execute("UPDATE DraftState SET phase_position = ?, next_position = 1, "
+                         "idle_turns = 0, status = 'waiting' WHERE session_id = ?",
+                         (position + 1, session_id))
+        else:                                     # keep next_position: carry the rotation over
+            conn.execute("UPDATE DraftState SET phase_position = ?, idle_turns = 0, "
+                         "status = 'waiting' WHERE session_id = ?", (position + 1, session_id))
         return _advance(conn, session_id)
