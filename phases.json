@@ -1,0 +1,5 @@
+[
+  {"name": "Unique dates",   "shift_types": ["weekday", "24h"], "max_picks": 1,    "exclusive": true},
+  {"name": "Weekday shifts", "shift_types": ["weekday"],        "max_picks": null, "exclusive": false},
+  {"name": "24-hour shifts", "shift_types": ["24h"],            "max_picks": null, "exclusive": false}
+]
