@@ -28,7 +28,7 @@ from exportSchedule import export_schedule
 from importPreferences import import_preferences, parse_date
 from importStaff import import_staff
 from loadPhases import load_phases
-from Models import Models
+from models import Models
 
 DEFAULT_DB = "scheduler.db"
 
